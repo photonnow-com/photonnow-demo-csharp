@@ -1,0 +1,948 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+
+// A soda machine connected to Photon Now.
+//
+// The Photon Now agent on this device listens on 127.0.0.1. The machine connects to it and says
+// which application it is. From then on it reports its stock and health, answers the actions an
+// operator runs from the dashboard, raises an alert when a product runs low, and reconnects when
+// the agent restarts.
+//
+// PHOTON_APPLICATION is the application's name in Photon Now. Without it the machine runs on its own.
+// PHOTON_APP_CHANNEL_PORT is the agent's port, for an agent that does not listen on 19140.
+//
+// Program reads the keyboard and draws the screen. SodaMachine keeps the stock. PhotonConnection
+// is the part to copy into your own app: it is everything that talks to the agent.
+
+namespace PhotonDemoApp
+{
+    class Program
+    {
+        private static readonly SodaMachine _machine = new SodaMachine();
+        private static readonly List<string> _lines = new List<string>();
+        private static readonly object _screen = new object();
+        private static PhotonConnection? _photon;
+
+        static void Main()
+        {
+            _machine.Changed += Show;
+
+            string? application = Environment.GetEnvironmentVariable("PHOTON_APPLICATION");
+
+            if (string.IsNullOrWhiteSpace(application))
+            {
+                Show("Running on its own. Set PHOTON_APPLICATION to connect to Photon.");
+            }
+            else
+            {
+                int port;
+                if (!int.TryParse(Environment.GetEnvironmentVariable("PHOTON_APP_CHANNEL_PORT"), out port))
+                {
+                    port = 19140;
+                }
+
+                _photon = new PhotonConnection(application.Trim(), port, _machine);
+                _photon.Message += Show;
+                _photon.StatusChanged += Draw;
+                _photon.Start();
+            }
+
+            Draw();
+
+            while (true)
+            {
+                char key = char.ToUpperInvariant(ReadKey());
+
+                if (key == 'Q')
+                {
+                    return;
+                }
+
+                try
+                {
+                    switch (key)
+                    {
+                        case '1': _machine.Dispense("Cola", 1); break;
+                        case '2': _machine.Dispense("Orange", 1); break;
+                        case '3': _machine.Dispense("Water", 1); break;
+                        case 'R': _machine.Restock(); break;
+                        case 'J': _machine.Jam(); break;
+                        case 'H': _machine.ClearJam(); break;
+                    }
+                }
+                catch (MachineException refused)
+                {
+                    Show(refused.Message + ".");
+                }
+            }
+        }
+
+        // A key from the terminal. Without a terminal, as when a service starts the app, keys are
+        // read from standard input, and once that ends the machine runs from the dashboard alone.
+        private static char ReadKey()
+        {
+            if (!Console.IsInputRedirected)
+            {
+                return Console.ReadKey(true).KeyChar;
+            }
+
+            int key = Console.In.Read();
+            if (key < 0)
+            {
+                Thread.Sleep(Timeout.Infinite);
+            }
+
+            return (char)key;
+        }
+
+        // Adds a line to "What is happening" and draws the screen again. Without a terminal there is
+        // no screen to draw, so the line is printed.
+        private static void Show(string line)
+        {
+            if (Console.IsOutputRedirected)
+            {
+                Console.WriteLine(line);
+                return;
+            }
+
+            lock (_screen)
+            {
+                _lines.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + line);
+                if (_lines.Count > 7)
+                {
+                    _lines.RemoveAt(0);
+                }
+            }
+
+            Draw();
+        }
+
+        private static void Draw()
+        {
+            if (Console.IsOutputRedirected)
+            {
+                return;
+            }
+
+            lock (_screen)
+            {
+                string state = "Idle";
+                string health = "Healthy";
+                if (_machine.Jammed)
+                {
+                    state = "Jammed";
+                    health = "Degraded";
+                }
+
+                List<string> stock = new List<string>();
+                foreach (KeyValuePair<string, int> product in _machine.Stock())
+                {
+                    stock.Add(product.Key + " " + product.Value);
+                }
+
+                string photon = "off";
+                if (_photon != null)
+                {
+                    photon = _photon.Status;
+                }
+
+                Console.Clear();
+                Console.WriteLine("PHOTON NOW  /  SODA MACHINE DEMO");
+                Console.WriteLine(new string('=', 48));
+                Console.WriteLine("State:  " + state.PadRight(12) + " Health: " + health);
+                Console.WriteLine("Stock:  " + string.Join("  ", stock));
+                Console.WriteLine("Photon: " + photon);
+                Console.WriteLine();
+                Console.WriteLine("Keys: [1] Cola  [2] Orange  [3] Water  [R] Restock");
+                Console.WriteLine("      [J] Jam   [H] Clear jam          [Q] Quit");
+                Console.WriteLine();
+                Console.WriteLine("What is happening");
+                foreach (string line in _lines)
+                {
+                    Console.WriteLine("  " + line);
+                }
+
+                if (_photon != null)
+                {
+                    Console.WriteLine();
+                    Console.WriteLine("Dispense, Restock and Clear jam also run from the dashboard.");
+                }
+            }
+        }
+    }
+
+    // Three products and a dispenser that can jam. The keyboard and the dashboard both use the
+    // machine, each from its own thread, so it locks around its stock.
+    class SodaMachine
+    {
+        public const int Full = 20;
+        public const int Low = 3;
+
+        private readonly object _gate = new object();
+        private readonly Dictionary<string, int> _stock = new Dictionary<string, int>();
+        private readonly List<string> _lowStock = new List<string>();
+        private bool _jammed;
+
+        public SodaMachine()
+        {
+            _stock["Cola"] = 12;
+            _stock["Orange"] = 8;
+            _stock["Water"] = 15;
+        }
+
+        // Raised each time the machine carries out an action, with a line that says what happened.
+        public event Action<string>? Changed;
+
+        public bool Jammed
+        {
+            get { lock (_gate) { return _jammed; } }
+        }
+
+        // A copy of the stock: each product and how many are left.
+        public Dictionary<string, int> Stock()
+        {
+            lock (_gate)
+            {
+                return new Dictionary<string, int>(_stock);
+            }
+        }
+
+        // Sells a product and returns how many are left.
+        public int Dispense(string sku, int quantity)
+        {
+            int left;
+
+            lock (_gate)
+            {
+                if (!_stock.ContainsKey(sku))
+                {
+                    throw new MachineException("unknown_sku", "This machine does not sell '" + sku + "'");
+                }
+
+                if (quantity < 1)
+                {
+                    throw new MachineException("invalid_quantity", "The quantity must be a whole number, 1 or more");
+                }
+
+                if (_jammed)
+                {
+                    throw new MachineException("jammed", "The dispenser is jammed");
+                }
+
+                left = _stock[sku];
+
+                if (left == 0)
+                {
+                    throw new MachineException("slot_empty", sku + " is out of stock");
+                }
+
+                if (left < quantity)
+                {
+                    throw new MachineException("not_enough_stock", "Only " + left + " " + sku + " left");
+                }
+
+                left -= quantity;
+                _stock[sku] = left;
+
+                if (left < Low && !_lowStock.Contains(sku))
+                {
+                    _lowStock.Add(sku);
+                }
+            }
+
+            Changed?.Invoke("Dispensed " + quantity + " " + sku + ", " + left + " left.");
+            return left;
+        }
+
+        public void Restock()
+        {
+            lock (_gate)
+            {
+                foreach (string sku in new List<string>(_stock.Keys))
+                {
+                    _stock[sku] = Full;
+                }
+
+                _lowStock.Clear();
+            }
+
+            Changed?.Invoke("Restocked, " + Full + " of each.");
+        }
+
+        public void Jam()
+        {
+            lock (_gate)
+            {
+                _jammed = true;
+            }
+
+            Changed?.Invoke("The dispenser jammed.");
+        }
+
+        // Returns whether there was a jam to clear.
+        public bool ClearJam()
+        {
+            bool cleared;
+
+            lock (_gate)
+            {
+                cleared = _jammed;
+                _jammed = false;
+            }
+
+            if (cleared)
+            {
+                Changed?.Invoke("Jam cleared.");
+            }
+            else
+            {
+                Changed?.Invoke("No jam to clear.");
+            }
+
+            return cleared;
+        }
+
+        // The next product that needs a low-stock alert, and how many of it are left. Returns
+        // false when there is none. A product stays on the list until AlertSent is called for it,
+        // and restocking empties the list.
+        public bool NextLowStock(out string sku, out int remaining)
+        {
+            lock (_gate)
+            {
+                if (_lowStock.Count == 0)
+                {
+                    sku = "";
+                    remaining = 0;
+                    return false;
+                }
+
+                sku = _lowStock[0];
+                remaining = _stock[sku];
+                return true;
+            }
+        }
+
+        public void AlertSent(string sku)
+        {
+            lock (_gate)
+            {
+                _lowStock.Remove(sku);
+            }
+        }
+
+        // Puts a product back on the list when its alert did not get through, if it is still low.
+        public void AlertNotSent(string sku)
+        {
+            lock (_gate)
+            {
+                if (_stock[sku] < Low && !_lowStock.Contains(sku))
+                {
+                    _lowStock.Add(sku);
+                }
+            }
+        }
+    }
+
+    // Thrown when the machine refuses an action. The code and message go back to the operator.
+    class MachineException : Exception
+    {
+        public MachineException(string code, string message) : base(message)
+        {
+            Code = code;
+        }
+
+        public string Code { get; }
+    }
+
+    // The connection to the Photon Now agent on this device. Nothing else in the app talks to Photon.
+    class PhotonConnection
+    {
+        private readonly string _application;
+        private readonly int _port;
+        private readonly SodaMachine _machine;
+
+        // A WebSocket sends one message at a time, and a key press and an action from the dashboard
+        // can both make the machine send at the same moment. Whoever holds this is the one sending.
+        private readonly SemaphoreSlim _sending = new SemaphoreSlim(1, 1);
+
+        // Alerts sent and not answered yet: each alert's id and its product.
+        private readonly Dictionary<string, string> _alertsWaiting = new Dictionary<string, string>();
+
+        private readonly Timer _resend;
+        private ClientWebSocket? _socket;
+        private bool _resendWaiting;
+        private bool _held;
+        private bool _poolEmpty;
+        private bool _offline;
+        private int _alertsSent;
+
+        public PhotonConnection(string application, int port, SodaMachine machine)
+        {
+            _application = application;
+            _port = port;
+            _machine = machine;
+            _resend = new Timer(OnResend);
+
+            _machine.Changed += OnMachineChanged;
+        }
+
+        // "connecting", "connected", or "not connected" and why.
+        public string Status { get; private set; } = "connecting";
+
+        // Both are raised on a background thread.
+        public event Action? StatusChanged;
+        public event Action<string>? Message;
+
+        // Returns at once. It connects in the background, and reconnects when the connection is lost.
+        public void Start()
+        {
+            Task.Run(StayConnectedAsync);
+        }
+
+        // The agent listens only while an application is assigned to this device, and it is away for
+        // a few seconds when it restarts or updates itself. A refused or dropped connection is
+        // normal, so wait a little longer each time and try again.
+        private async Task StayConnectedAsync()
+        {
+            int wait = 1;
+
+            while (true)
+            {
+                ClientWebSocket socket = new ClientWebSocket();
+                string why;
+
+                try
+                {
+                    await socket.ConnectAsync(new Uri("ws://127.0.0.1:" + _port + "/"), CancellationToken.None);
+
+                    await SendAsync(socket, new JsonObject
+                    {
+                        ["type"] = "hello",
+                        ["protocol"] = 1,
+                        ["application"] = _application
+                    });
+
+                    JsonObject? answer = await ReceiveAsync(socket);
+
+                    if (answer != null && (string?)answer["type"] == "ready")
+                    {
+                        wait = 1;
+                        _socket = socket;
+                        SetOnline();
+                        await SendStateAsync();
+
+                        why = await ListenAsync(socket);
+                    }
+                    else if (answer != null)
+                    {
+                        // An error frame. Its message says why, for example that the application
+                        // is not assigned to this device.
+                        why = (string?)answer["message"] ?? "the agent did not accept the connection";
+                    }
+                    else
+                    {
+                        why = "the agent did not accept the connection";
+                    }
+                }
+                catch (Exception error)
+                {
+                    why = Reason(error);
+                }
+
+                // Close the socket first, which ends any send still under way, and then wait for that
+                // send to finish, so every alert written on this connection is in the list below.
+                socket.Dispose();
+                await _sending.WaitAsync();
+
+                try
+                {
+                    _socket = null;
+
+                    // An alert that got no answer may not have reached Photon, so it goes again on
+                    // the next connection. Its dedupKey makes Photon count a copy with the first one.
+                    lock (_alertsWaiting)
+                    {
+                        foreach (string sku in _alertsWaiting.Values)
+                        {
+                            _machine.AlertNotSent(sku);
+                        }
+
+                        _alertsWaiting.Clear();
+                    }
+                }
+                finally
+                {
+                    _sending.Release();
+                }
+
+                SetOffline(why);
+
+                await Task.Delay(TimeSpan.FromSeconds(wait));
+                wait = Math.Min(wait * 2, 5);
+            }
+        }
+
+        // Reads what the agent sends until the connection ends. Returns why it ended.
+        private async Task<string> ListenAsync(ClientWebSocket socket)
+        {
+            string? closing = null;
+
+            while (true)
+            {
+                JsonObject? frame = await ReceiveAsync(socket);
+
+                if (frame == null)
+                {
+                    return closing ?? "the agent closed the connection";
+                }
+
+                switch ((string?)frame["type"])
+                {
+                    case "invoke":
+                        await SendAsync(socket, Answer(frame));
+                        break;
+
+                    case "ack":
+                        // The answer to an alert carries the alert's id. A report's ack has none.
+                        AlertAnswered((string?)frame["id"]);
+
+                        if (frame["id"] != null && (bool?)frame["deduplicated"] == true)
+                        {
+                            Say("Photon counted the low-stock alert with the earlier ones ("
+                                + frame["occurrenceCount"] + " so far).");
+                        }
+                        else if (frame["id"] != null)
+                        {
+                            Say("Photon accepted the low-stock alert.");
+                        }
+
+                        break;
+
+                    case "error":
+                        string? code = (string?)frame["code"];
+                        string? product = AlertAnswered((string?)frame["id"]);
+                        JsonValue? retryAfter = frame["retryAfterMs"] as JsonValue;
+                        int milliseconds;
+
+                        if (product != null)
+                        {
+                            // Photon was busy or out of reach, so the alert goes again with the next
+                            // report. Any other refusal would only be refused again.
+                            if (code == "rate_limited" || code == "upstream_unavailable")
+                            {
+                                _machine.AlertNotSent(product);
+                            }
+
+                            Say("Photon did not take the low-stock alert: " + frame["message"]);
+                        }
+                        else if (code == "closed")
+                        {
+                            // The agent says why just before it closes the connection.
+                            closing = (string?)frame["message"];
+                        }
+                        else if (code == "rate_limited" && frame["id"] == null
+                                 && retryAfter != null && retryAfter.TryGetValue(out milliseconds))
+                        {
+                            SendAgainLater(milliseconds);
+                        }
+                        else
+                        {
+                            if (code == "ingest_paused")
+                            {
+                                // The data pool is empty, and this report was not kept.
+                                _poolEmpty = true;
+                                _held = false;
+                            }
+
+                            Say("Photon said no: " + frame["message"]);
+                        }
+
+                        break;
+
+                    case "refused":
+                        Say("Photon refused a report: " + frame["reason"]);
+                        break;
+
+                    case "status":
+                        string? ingest = (string?)frame["ingest"];
+
+                        // Reports stop in two ways. A pause that carries retryAfterMs is a short
+                        // hold, and the agent sends the last report itself when it ends. Any
+                        // other pause means the data pool is empty and no report is kept, so
+                        // send the state as it is now when reports are taken again.
+                        if (ingest == "active")
+                        {
+                            Say("Photon is taking reports again.");
+
+                            if (!_held)
+                            {
+                                await SendStateAsync();
+                            }
+
+                            _held = false;
+                            _poolEmpty = false;
+                        }
+                        else
+                        {
+                            Say("Photon paused reports: " + frame["reason"]);
+
+                            if (frame["retryAfterMs"] == null)
+                            {
+                                _poolEmpty = true;
+                                _held = false;
+                            }
+                            else if (!_poolEmpty)
+                            {
+                                _held = true;
+                            }
+                        }
+
+                        break;
+                }
+            }
+        }
+
+        // Carries out an action run from the dashboard and answers it with a result frame, or with
+        // an error frame when the machine cannot do it. Both carry the id of the invoke they answer.
+        private JsonObject Answer(JsonObject invoke)
+        {
+            string? id = (string?)invoke["id"];
+            string? action = (string?)invoke["action"];
+            JsonObject input = invoke["input"] as JsonObject ?? new JsonObject();
+            JsonObject result = new JsonObject();
+
+            Say("The dashboard ran " + action + ".");
+
+            try
+            {
+                switch (action)
+                {
+                    case "dispense":
+                        result["dispensed"] = true;
+                        result["remaining"] = _machine.Dispense(Sku(input["sku"]), Quantity(input["quantity"]));
+                        break;
+
+                    case "restock":
+                        _machine.Restock();
+                        result["restocked"] = true;
+                        break;
+
+                    case "clear-jam":
+                        result["cleared"] = _machine.ClearJam();
+                        break;
+
+                    default:
+                        throw new MachineException("unknown_action", "This machine has no action '" + action + "'");
+                }
+            }
+            catch (MachineException refused)
+            {
+                Say(refused.Message + ".");
+
+                return new JsonObject
+                {
+                    ["type"] = "error",
+                    ["id"] = id,
+                    ["code"] = refused.Code,
+                    ["message"] = refused.Message
+                };
+            }
+
+            return new JsonObject
+            {
+                ["type"] = "result",
+                ["id"] = id,
+                ["result"] = result
+            };
+        }
+
+        private static string Sku(JsonNode? value)
+        {
+            if (value == null)
+            {
+                return "";
+            }
+
+            return value.ToString();
+        }
+
+        // The dashboard sends the quantity as a JSON number, which may not be a whole one. That
+        // gives 0 here, which the machine refuses. An action run without a quantity sells one.
+        private static int Quantity(JsonNode? value)
+        {
+            if (value == null)
+            {
+                return 1;
+            }
+
+            JsonValue? number = value as JsonValue;
+            int quantity;
+
+            if (number != null && number.TryGetValue(out quantity))
+            {
+                return quantity;
+            }
+
+            return 0;
+        }
+
+        private async void OnMachineChanged(string what)
+        {
+            await SendStateAsync();
+        }
+
+        // Sends the stock and health, and then the alert for each product a sale has left low.
+        // With no connection it sends nothing: the next connection starts by calling this, and the
+        // machine keeps a low product on its list until the alert has gone out. An alert that does
+        // not get through puts its product back on the list.
+        private async Task SendStateAsync()
+        {
+            await _sending.WaitAsync();
+
+            try
+            {
+                ClientWebSocket? socket = _socket;
+
+                if (socket == null)
+                {
+                    return;
+                }
+
+                // Read the machine only now that it is our turn to send, so two changes close
+                // together are reported in the order they happened.
+                await WriteAsync(socket, Report());
+
+                string sku;
+                int remaining;
+
+                while (_machine.NextLowStock(out sku, out remaining))
+                {
+                    _alertsSent++;
+                    string id = "alert-" + _alertsSent;
+
+                    lock (_alertsWaiting)
+                    {
+                        _alertsWaiting[id] = sku;
+                    }
+
+                    _machine.AlertSent(sku);
+                    await WriteAsync(socket, Alert(id, sku, remaining));
+                }
+            }
+            catch (Exception)
+            {
+                // The connection dropped. ListenAsync sees that too, and the loop reconnects.
+            }
+            finally
+            {
+                _sending.Release();
+            }
+        }
+
+        // Stock and health, as the dashboard shows them. The state can be any JSON object. The
+        // health status is healthy, degraded or down.
+        private JsonObject Report()
+        {
+            JsonObject inventory = new JsonObject();
+            int total = 0;
+
+            foreach (KeyValuePair<string, int> product in _machine.Stock())
+            {
+                inventory[product.Key] = product.Value;
+                total += product.Value;
+            }
+
+            JsonObject state = new JsonObject();
+            JsonObject health = new JsonObject();
+
+            if (_machine.Jammed)
+            {
+                state["machineState"] = "Jammed";
+                health["status"] = "degraded";
+                health["reason"] = "Dispenser jammed";
+            }
+            else
+            {
+                state["machineState"] = "Idle";
+                health["status"] = "healthy";
+            }
+
+            state["inventory"] = inventory;
+            state["totalItems"] = total;
+
+            return new JsonObject
+            {
+                ["type"] = "report",
+                ["state"] = state,
+                ["health"] = health
+            };
+        }
+
+        // Photon counts alerts with the same dedupKey in the same five-minute window as one, so a
+        // product that keeps selling does not send an email per can.
+        private static JsonObject Alert(string id, string sku, int remaining)
+        {
+            return new JsonObject
+            {
+                ["type"] = "alert",
+                ["id"] = id,
+                ["severity"] = "warning",
+                ["key"] = "inventory.low",
+                ["message"] = sku + " stock is below " + SodaMachine.Low,
+                ["dedupKey"] = sku.ToLowerInvariant() + "-low",
+                ["metadata"] = new JsonObject
+                {
+                    ["sku"] = sku,
+                    ["remaining"] = remaining
+                }
+            };
+        }
+
+        // Too many reports in a row. The agent says when the next one may go, and the dashboard
+        // shows the last report that got through until then, so send the state again at that time.
+        // Only one resend is ever waiting: a later call moves it.
+        private void SendAgainLater(int milliseconds)
+        {
+            if (!_resendWaiting)
+            {
+                double seconds = Math.Ceiling(milliseconds / 1000.0);
+
+                _resendWaiting = true;
+                Say("Photon is holding reports. Sending the stock again in " + seconds + " s.");
+            }
+
+            _resend.Change(milliseconds, Timeout.Infinite);
+        }
+
+        private async void OnResend(object? state)
+        {
+            _resendWaiting = false;
+            await SendStateAsync();
+        }
+
+        // Forgets an alert once it is answered, and returns its product. Null for any other answer.
+        private string? AlertAnswered(string? id)
+        {
+            if (id == null)
+            {
+                return null;
+            }
+
+            lock (_alertsWaiting)
+            {
+                string? sku;
+                if (_alertsWaiting.TryGetValue(id, out sku))
+                {
+                    _alertsWaiting.Remove(id);
+                }
+
+                return sku;
+            }
+        }
+
+        private async Task SendAsync(ClientWebSocket socket, JsonObject frame)
+        {
+            await _sending.WaitAsync();
+
+            try
+            {
+                await WriteAsync(socket, frame);
+            }
+            finally
+            {
+                _sending.Release();
+            }
+        }
+
+        private static Task WriteAsync(ClientWebSocket socket, JsonObject frame)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(frame.ToJsonString());
+
+            return socket.SendAsync(bytes, WebSocketMessageType.Text, true, CancellationToken.None);
+        }
+
+        // One message from the agent. Null once the agent has closed the connection, or when what
+        // it sent is not a JSON object, which ends the connection the same way.
+        private static async Task<JsonObject?> ReceiveAsync(ClientWebSocket socket)
+        {
+            byte[] buffer = new byte[16 * 1024];
+            MemoryStream message = new MemoryStream();
+
+            while (true)
+            {
+                WebSocketReceiveResult received = await socket.ReceiveAsync(buffer, CancellationToken.None);
+
+                if (received.MessageType == WebSocketMessageType.Close)
+                {
+                    return null;
+                }
+
+                message.Write(buffer, 0, received.Count);
+
+                if (received.EndOfMessage)
+                {
+                    break;
+                }
+            }
+
+            try
+            {
+                return JsonNode.Parse(message.ToArray()) as JsonObject;
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        private void SetOnline()
+        {
+            _offline = false;
+            _held = false;
+            _poolEmpty = false;
+            Status = "connected";
+            StatusChanged?.Invoke();
+            Say("Connected to Photon as " + _application + ".");
+        }
+
+        // Shows the reason once per outage. The tries that follow only change the status line.
+        private void SetOffline(string why)
+        {
+            why = why.TrimEnd('.');
+            bool first = !_offline;
+
+            _offline = true;
+            Status = "not connected (" + why + ")";
+            StatusChanged?.Invoke();
+
+            if (first)
+            {
+                Say("Not connected to Photon: " + why + ". Trying again.");
+            }
+        }
+
+        private void Say(string line)
+        {
+            Message?.Invoke(line);
+        }
+
+        private static string Reason(Exception error)
+        {
+            WebSocketException? dropped = error as WebSocketException;
+
+            if (dropped != null && dropped.WebSocketErrorCode == WebSocketError.ConnectionClosedPrematurely)
+            {
+                return "the agent went away";
+            }
+
+            return error.GetBaseException().Message;
+        }
+    }
+}
