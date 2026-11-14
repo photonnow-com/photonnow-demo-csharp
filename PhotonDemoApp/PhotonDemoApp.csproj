@@ -6,4 +6,8 @@
     <AssemblyName>photon-demo-app</AssemblyName>
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <None Update="shop.html" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

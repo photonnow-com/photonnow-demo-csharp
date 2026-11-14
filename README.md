@@ -11,7 +11,10 @@ It shows four things:
 - an alert when a product is running low
 - reconnecting when the agent restarts
 
-Everything is in [`PhotonDemoApp/Program.cs`](PhotonDemoApp/Program.cs).
+It also serves a page for phones, so people can buy from the machine through a Photon Now web tunnel.
+
+The code is in [`PhotonDemoApp/Program.cs`](PhotonDemoApp/Program.cs), and the page is
+[`PhotonDemoApp/shop.html`](PhotonDemoApp/shop.html).
 
 ## Try it in Docker
 
@@ -80,6 +83,17 @@ The actions and their fields are defined in Photon Now, on the `soda-machine` ap
 A sale that leaves fewer than 3 of a product raises an `inventory.low` alert. If Photon cannot
 take it, for example while the device is offline, the app sends it again with its next report. A
 jam reports the app as degraded until it is cleared.
+
+## The page for phones
+
+The app serves a page on port 8000: the three products, how many of each are left, and a Buy button
+for each. It listens on this computer only. To open it from a phone, open the device in the dashboard,
+go to **Tunnels**, choose **Add tunnel**, and pick **HTTP / HTTPS** with local port `8000`. Then open
+the tunnel's address on the phone.
+
+A purchase sells from the same stock as the keyboard and the dashboard, and every open page shows the
+change about a second later. If another program already uses port 8000, the app runs without the page
+and says so on its screen.
 
 ## How it talks to Photon Now
 

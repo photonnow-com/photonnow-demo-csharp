@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0a0a">
+<title>The Soda Machine</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0a0a0a;
+    --card: #171717;
+    --raised: #262626;
+    --line: rgba(255, 255, 255, 0.1);
+    --fg: #fafafa;
+    --muted: #a1a1a1;
+    --warn: #f0c14b;
+    --cola: #e5484d;
+    --orange: #f5a524;
+    --water: #4cb5e8;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg); }
+  body {
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    /* Safari blurs the top of the page under its own bar, which is not always a safe area, so the top gets room of its own. */
+    padding: max(64px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  }
+  main { max-width: 440px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+  header { display: grid; grid-template-columns: 40px 1fr; gap: 12px; align-items: start; }
+  header svg { width: 40px; height: 40px; }
+  .title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+  h1 { margin: 0; font-size: 22px; line-height: 1.15; letter-spacing: -0.02em; }
+  .presence {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px;
+    font-size: 12px; font-weight: 500; border: 1px solid; transition: color 0.5s, background-color 0.5s, border-color 0.5s;
+  }
+  .presence[hidden] { display: none; }
+  .presence.online { color: #4ade80; background: rgba(34, 197, 94, 0.1); border-color: rgba(34, 197, 94, 0.3); }
+  .presence.offline { color: #fb923c; background: rgba(249, 115, 22, 0.1); border-color: rgba(249, 115, 22, 0.3); }
+  .dot { position: relative; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .online .dot::after {
+    content: ""; position: absolute; inset: 0; border-radius: 50%; background: currentColor;
+    animation: ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;
+  }
+  @keyframes ping { 75%, 100% { transform: scale(2.5); opacity: 0; } }
+  /* Room for a two-line notice whatever the message, so nothing below moves when it changes. */
+  #status { margin: 5px 0 0; min-height: 46px; font-size: 13px; line-height: 1.45; color: var(--muted); }
+  /* A problem or a restock shows as the dashboard's notices do: a tinted box with an icon, as wide as its words. */
+  #status .notice {
+    display: flex; width: fit-content; gap: 8px; align-items: flex-start; padding: 5px 10px;
+    border: 1px solid; border-radius: 8px; line-height: 1.3; animation: enter 0.3s ease-out;
+  }
+  #status .notice span { text-wrap: balance; }
+  #status .notice svg { flex: none; width: 15px; height: 15px; margin-top: 1px; }
+  #status .notice.out { color: #fcd34d; background: rgba(245, 158, 11, 0.1); border-color: rgba(245, 158, 11, 0.3); }
+  #status .notice.ok { color: #86efac; background: rgba(34, 197, 94, 0.1); border-color: rgba(34, 197, 94, 0.3); }
+  #status .plain { animation: enter 0.3s ease-out; }
+  @keyframes enter { from { opacity: 0; } to { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) {
+    .online .dot::after, #status .notice, #status .plain { animation: none; }
+  }
+  #status.out { color: var(--warn); font-weight: 500; }
+  #status.ok { color: var(--fg); font-weight: 500; }
+  ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+  .product { display: grid; gap: 6px; padding: 8px 12px 10px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+  .top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .name { font-size: 16px; font-weight: 600; }
+  .left { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .left b { color: var(--fg); font-weight: 600; }
+  .low .left, .low .left b { color: var(--warn); }
+  .cans { display: grid; grid-template-columns: repeat(20, 1fr); gap: 3px; }
+  .can { aspect-ratio: 1 / 1.3; border-radius: 3px; background: var(--hue); }
+  .can.gone { background: transparent; box-shadow: inset 0 0 0 1px var(--line); }
+  button {
+    height: 40px; border: 0; border-radius: 10px; background: var(--fg); color: var(--bg);
+    font: inherit; font-size: 15px; font-weight: 600; cursor: pointer;
+  }
+  button:active { transform: scale(0.985); }
+  button:disabled { background: var(--raised); color: var(--muted); cursor: default; transform: none; }
+  footer { display: flex; justify-content: space-between; gap: 8px; padding: 2px 2px 0; font-size: 12.5px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <svg viewBox="0 0 512 512" aria-hidden="true">
+      <defs>
+        <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#7c3aed"/><stop offset="0.5" stop-color="#a855f7"/><stop offset="1" stop-color="#d946ef"/>
+        </linearGradient>
+      </defs>
+      <rect width="512" height="512" rx="113" fill="#09090b"/>
+      <svg x="72" y="72" width="369" height="369" viewBox="239 279 1565 1566">
+        <path transform="translate(709,359)" fill="url(#brand)" d="m0 0h599l40 1 4 4 1 3 1 220v142h316l50 1 3 3 1 3v295l-1 49-2 21-4 6-19 19-7 8-70 70h-2l-2 4-8 7-114 114-7 8-3 3h-2l-2 4-100 100-8 7-8 8-13 9-9 2-115 1-492 2-38 1-1 83v200l-2 3-6 2-277 1-47 1-24 1h-15l-3-5-2-48-2-115v-109l6-14 11-12 7-8 197-197 8-7 36-36 7-8 56-56 5-6 8-7 11-11 6-5 11-14 5-4 4-1h57l323 1h97l21-1 8-5 11-10 9-11 26-26 8-7 14-14 2-3h2l2-4 24-24 7-8 9-9 7-8 15-15 6-5 6-9v-67l-1-52-3-93-1-1h-498l-8 7-33 33-7 8-30 30-7 8-28 28-7 8-21 21-8 11-2 4-1 209-3 3-14-1h-19l-70 2-153 1-70 1h-42l-1-1-1-15-1-40-2-127v-125l1-54 4-10 7-9 6-7h2l2-4 124-124h2l2-4 8-7 137-137 7-8 45-45 8-7 13-12 10-6 5-2z"/>
+      </svg>
+    </svg>
+    <div>
+      <div class="title">
+        <h1>The Soda Machine</h1>
+        <span id="presence" class="presence" hidden><i class="dot"></i><span></span></span>
+      </div>
+      <div id="status" role="status" aria-live="polite"></div>
+    </div>
+  </header>
+  <ul id="shelf"></ul>
+  <footer><span id="mine">You haven't bought anything yet</span><span>Nothing is charged</span></footer>
+</main>
+<script>
+  var PRODUCTS = [
+    { sku: "Cola", icon: "🥤", hue: "var(--cola)" },
+    { sku: "Orange", icon: "🍊", hue: "var(--orange)" },
+    { sku: "Water", icon: "💧", hue: "var(--water)" }
+  ];
+  var FULL = 20, LOW = 3;
+  var ABOUT = "A remote machine behind an ordinary router. You reach it through Photon Now.";
+
+  var machine = null;      // the last answer from /stock
+  var reachable = true;
+  var bought = 0;
+  var restocks = null;
+  var restockedUntil = 0;
+  var coming = {};         // sku -> when its "coming up" message ends
+  var buying = {};
+  var sent = 0;            // answers can arrive out of order, so each request is numbered
+  var shown = 0;           // and only an answer newer than the one on screen is shown
+
+  var shelf = document.getElementById("shelf");
+  var rows = {};
+
+  PRODUCTS.forEach(function (product) {
+    var li = document.createElement("li");
+    li.className = "product";
+    li.style.setProperty("--hue", product.hue);
+    li.innerHTML = '<div class="top"><span class="name">' + product.icon + " " + product.sku + '</span><span class="left"></span></div>'
+      + '<div class="cans">' + '<i class="can"></i>'.repeat(FULL) + "</div>"
+      + "<button type=\"button\">Buy</button>";
+    li.querySelector("button").addEventListener("click", function () { buy(product.sku); });
+    shelf.appendChild(li);
+    rows[product.sku] = li;
+  });
+
+  function render() {
+    var now = Date.now();
+    var allGone = machine !== null && PRODUCTS.every(function (p) { return machine.stock[p.sku] === 0; });
+
+    PRODUCTS.forEach(function (product) {
+      var li = rows[product.sku];
+      var left = machine === null ? 0 : machine.stock[product.sku];
+      var button = li.querySelector("button");
+
+      li.classList.toggle("low", left > 0 && left < LOW);
+      li.querySelector(".left").innerHTML = machine === null ? ""
+        : left === 0 ? "Sold out"
+        : (left < LOW ? "Almost gone · " : "") + "<b>" + left + "</b> left";
+      li.querySelectorAll(".can").forEach(function (can, i) { can.classList.toggle("gone", i >= left); });
+
+      button.disabled = !reachable || machine === null || machine.jammed || left === 0 || buying[product.sku];
+      button.textContent = left === 0 && machine !== null ? "Sold out"
+        : coming[product.sku] > now ? product.sku + " coming up!"
+        : "Buy";
+    });
+
+    if (!reachable) {
+      setStatus("Can't reach the machine right now.", "out");
+    } else if (machine !== null && machine.jammed) {
+      setStatus("The machine is jammed. The operator can clear it from the dashboard.", "out");
+    } else if (allGone) {
+      setStatus(machine.connected ? "Empty! The operator has been alerted." : "Empty!", "out");
+    } else if (restockedUntil > now) {
+      setStatus("Restocked by the operator.", "ok");
+    } else {
+      setStatus(ABOUT, "");
+    }
+
+    var presence = document.getElementById("presence");
+    presence.hidden = reachable && machine === null;
+    presence.className = "presence " + (reachable ? "online" : "offline");
+    presence.lastChild.textContent = reachable ? "Online" : "Offline";
+
+    document.getElementById("mine").textContent = bought === 0 ? "You haven't bought anything yet" : "You've bought " + bought;
+  }
+
+  var WARNING = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4"/><path d="M10.24 3.96 2.15 17.5A2 2 0 0 0 3.86 20.5h16.28a2 2 0 0 0 1.71-3l-8.09-13.54a2 2 0 0 0-3.42 0z"/><path d="M12 16h.01"/></svg>';
+  var DONE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>';
+  var shownText = null;
+
+  // Shows the line under the title: plain for the usual description, a notice for a problem or a restock.
+  // It fades in when it changes, but not when the page first loads.
+  function setStatus(text, kind) {
+    if (shownText === text) return;
+    var first = shownText === null;
+    shownText = text;
+    var status = document.getElementById("status");
+    status.innerHTML = kind
+      ? '<div class="notice ' + kind + '">' + (kind === "ok" ? DONE : WARNING) + '<span></span></div>'
+      : '<div class="plain"><span></span></div>';
+    status.querySelector("span").textContent = text;
+    if (first) status.firstChild.style.animation = "none";
+    fitNotice();
+  }
+
+  // A box whose words wrap would otherwise be as wide as the page, with a gap after its longest line.
+  function fitNotice() {
+    var words = document.querySelector("#status .notice span");
+    if (!words) return;
+    words.style.width = "";
+    var range = document.createRange();
+    range.selectNodeContents(words);
+    var widest = 0;
+    Array.prototype.forEach.call(range.getClientRects(), function (line) { widest = Math.max(widest, line.width); });
+    words.style.width = Math.ceil(widest) + "px";
+  }
+
+  window.addEventListener("resize", fitNotice);
+
+  function update(answer, number) {
+    if (number < shown) return;
+    shown = number;
+    if (restocks !== null && answer.restocks > restocks) {
+      restockedUntil = Date.now() + 3000;
+      setTimeout(render, 3100);
+    }
+    restocks = answer.restocks;
+    machine = answer;
+    reachable = true;
+    render();
+  }
+
+  // A request that hangs counts as failed after 5 seconds, so polling carries on and a Buy button comes back.
+  function request(path, method) {
+    var controller = new AbortController();
+    setTimeout(function () { controller.abort(); }, 5000);
+    return fetch(path, { method: method, cache: "no-store", signal: controller.signal });
+  }
+
+  function failed(number) {
+    if (number < shown) return;
+    reachable = false;
+    render();
+  }
+
+  function fetchStock() {
+    var number = ++sent;
+    return request("stock", "GET")
+      .then(function (response) {
+        if (!response.ok) throw new Error(response.status);
+        return response.json();
+      })
+      .then(function (answer) { update(answer, number); })
+      .catch(function () { failed(number); });
+  }
+
+  // Asks for the stock once a second, so every phone sees a sale or a restock about a second later.
+  function poll() {
+    fetchStock().then(function () { setTimeout(poll, 1000); });
+  }
+
+  function buy(sku) {
+    var number = ++sent;
+    buying[sku] = true;
+    render();
+    request("buy/" + encodeURIComponent(sku), "POST")
+      .then(function (response) {
+        if (!response.ok) {
+          // Someone else got the last can, or the machine jammed: show what it has now.
+          return fetchStock();
+        }
+        return response.json().then(function (answer) {
+          bought++;
+          coming[sku] = Date.now() + 900;
+          setTimeout(render, 1000);
+          update(answer, number);
+        });
+      })
+      .catch(function () { failed(number); })
+      .then(function () {
+        buying[sku] = false;
+        render();
+      });
+  }
+
+  render();
+  poll();
+</script>
+</body>
+</html>

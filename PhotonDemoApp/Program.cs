@@ -1,12 +1,20 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 // A soda machine connected to Photon Now.
 //
@@ -19,7 +27,8 @@ using System.Threading.Tasks;
 // PHOTON_APP_CHANNEL_PORT is the agent's port, for an agent that does not listen on 19140.
 //
 // Program reads the keyboard and draws the screen. SodaMachine keeps the stock. PhotonConnection
-// is the part to copy into your own app: it is everything that talks to the agent.
+// is the part to copy into your own app: it is everything that talks to the agent. ShopPage serves
+// the machine's page for phones on port 8000, for a Photon Now web tunnel.
 
 namespace PhotonDemoApp
 {
@@ -29,6 +38,7 @@ namespace PhotonDemoApp
         private static readonly List<string> _lines = new List<string>();
         private static readonly object _screen = new object();
         private static PhotonConnection? _photon;
+        private static string _page = "";
 
         static void Main()
         {
@@ -51,6 +61,21 @@ namespace PhotonDemoApp
                 _photon = new PhotonConnection(application.Trim(), port, _machine);
                 _photon.Message += Show;
                 _photon.StatusChanged += Draw;
+            }
+
+            string? problem = new ShopPage(_machine, _photon).Start();
+            if (problem == null)
+            {
+                _page = "localhost:" + ShopPage.Port;
+            }
+            else
+            {
+                _page = "off";
+                Show("The shop page did not start: " + problem);
+            }
+
+            if (_photon != null)
+            {
                 _photon.Start();
             }
 
@@ -159,6 +184,7 @@ namespace PhotonDemoApp
                 Console.WriteLine("State:  " + state.PadRight(12) + " Health: " + health);
                 Console.WriteLine("Stock:  " + string.Join("  ", stock));
                 Console.WriteLine("Photon: " + photon);
+                Console.WriteLine("Page:   " + _page);
                 Console.WriteLine();
                 Console.WriteLine("Keys: [1] Cola  [2] Orange  [3] Water  [R] Restock");
                 Console.WriteLine("      [J] Jam   [H] Clear jam          [Q] Quit");
@@ -189,6 +215,7 @@ namespace PhotonDemoApp
         private readonly Dictionary<string, int> _stock = new Dictionary<string, int>();
         private readonly List<string> _lowStock = new List<string>();
         private bool _jammed;
+        private int _restocks;
 
         public SodaMachine()
         {
@@ -203,6 +230,12 @@ namespace PhotonDemoApp
         public bool Jammed
         {
             get { lock (_gate) { return _jammed; } }
+        }
+
+        // How many times the machine has been restocked since it started.
+        public int Restocks
+        {
+            get { lock (_gate) { return _restocks; } }
         }
 
         // A copy of the stock: each product and how many are left.
@@ -271,6 +304,7 @@ namespace PhotonDemoApp
                 }
 
                 _lowStock.Clear();
+                _restocks++;
             }
 
             Changed?.Invoke("Restocked, " + Full + " of each.");
@@ -944,5 +978,148 @@ namespace PhotonDemoApp
 
             return error.GetBaseException().Message;
         }
+    }
+
+    // The machine's page for phones. It listens on this computer only. Open a web tunnel to port
+    // 8000 from the dashboard, and anyone with the tunnel's address can buy from the machine.
+    class ShopPage
+    {
+        public const int Port = 8000;
+
+        private readonly SodaMachine _machine;
+        private readonly PhotonConnection? _photon;
+        private byte[] _html = new byte[0];
+
+        // photon is null when the machine runs on its own.
+        public ShopPage(SodaMachine machine, PhotonConnection? photon)
+        {
+            _machine = machine;
+            _photon = photon;
+        }
+
+        // Returns null once the page is up, or why it could not start, such as another program
+        // already using the port.
+        public string? Start()
+        {
+            if (InUse())
+            {
+                return "another program is using port " + Port;
+            }
+
+            try
+            {
+                _html = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "shop.html"));
+
+                WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
+                builder.Logging.ClearProviders();
+                builder.WebHost.UseUrls("http://localhost:" + Port);
+                // A purchase has no body, so a large one is refused before it is read.
+                builder.WebHost.ConfigureKestrel(LimitBody);
+
+                WebApplication app = builder.Build();
+                app.MapGet("/", Page);
+                app.MapGet("/stock", Stock);
+                app.MapPost("/buy/{sku}", Buy);
+                // The page takes over Ctrl+C and the signal that stops a service. Either one ends the app.
+                app.Lifetime.ApplicationStopping.Register(Quit);
+                app.Start();
+                return null;
+            }
+            catch (IOException error)
+            {
+                return error.Message;
+            }
+        }
+
+        // On macOS and Windows, a program listening on every address does not stop us listening on
+        // localhost, and we would take its local visitors. So ask first whether anything answers.
+        private static bool InUse()
+        {
+            return Answers(IPAddress.Loopback) || Answers(IPAddress.IPv6Loopback);
+        }
+
+        // Gives up after half a second: Windows takes about two to refuse a closed port, and a program
+        // that never accepts must not hold the machine up.
+        private static bool Answers(IPAddress address)
+        {
+            try
+            {
+                using (TcpClient probe = new TcpClient(address.AddressFamily))
+                {
+                    return probe.ConnectAsync(address, Port).Wait(500);
+                }
+            }
+            catch (Exception error) when (error is SocketException || error is AggregateException)
+            {
+                return false;
+            }
+        }
+
+        private static void Quit()
+        {
+            Environment.Exit(0);
+        }
+
+        private static void LimitBody(KestrelServerOptions options)
+        {
+            options.Limits.MaxRequestBodySize = 1024;
+        }
+
+        private IResult Page()
+        {
+            return Results.Bytes(_html, "text/html; charset=utf-8");
+        }
+
+        private IResult Stock()
+        {
+            return Results.Json(new StockReport(_machine, _photon));
+        }
+
+        // Sells one can. Two phones buying the last can at once: the machine's lock lets one of
+        // them have it, and the other gets slot_empty.
+        private IResult Buy(string sku)
+        {
+            try
+            {
+                _machine.Dispense(sku, 1);
+            }
+            catch (MachineException refused)
+            {
+                return Results.Json(new Refusal(refused), statusCode: 409);
+            }
+
+            return Results.Json(new StockReport(_machine, _photon));
+        }
+    }
+
+    // What the page reads once a second.
+    class StockReport
+    {
+        public StockReport(SodaMachine machine, PhotonConnection? photon)
+        {
+            Stock = machine.Stock();
+            Jammed = machine.Jammed;
+            Restocks = machine.Restocks;
+            Connected = photon != null && photon.Status == "connected";
+        }
+
+        public Dictionary<string, int> Stock { get; }
+        public bool Jammed { get; }
+        public int Restocks { get; }
+
+        // Whether the machine is connected to Photon, so the page only says the operator was alerted when it was.
+        public bool Connected { get; }
+    }
+
+    class Refusal
+    {
+        public Refusal(MachineException refused)
+        {
+            Error = refused.Code;
+            Message = refused.Message;
+        }
+
+        public string Error { get; }
+        public string Message { get; }
     }
 }
