@@ -204,8 +204,8 @@ namespace PhotonDemoApp
                 if (_photon != null)
                 {
                     Console.WriteLine();
-                    Console.WriteLine("Dispense, Restock and Clear jam also run from the dashboard, and so do");
-                    Console.WriteLine("Lock buying and Unlock buying, for the page.");
+                    Console.WriteLine("Dispense, Restock, Clear jam, Lock buying and Unlock buying");
+                    Console.WriteLine("also run from the dashboard.");
                 }
             }
         }
