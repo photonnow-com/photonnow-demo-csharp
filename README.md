@@ -7,7 +7,7 @@ and JSON.
 It shows four things:
 
 - stock and health on the dashboard, updated as they change
-- three actions an operator runs from the dashboard: Dispense, Restock and Clear jam
+- actions an operator runs from the dashboard: Dispense, Restock, Clear jam, and Lock and Unlock buying
 - an alert when a product is running low
 - reconnecting when the agent restarts
 
@@ -19,7 +19,7 @@ The code is in [`PhotonDemoApp/Program.cs`](PhotonDemoApp/Program.cs), and the p
 ## Try it in Docker
 
 You need a Photon Now account and Docker. In the dashboard, open **Devices**, choose **Add Device**, then
-**Try the demo**. That adds a demo device and the `soda-machine` application with its three actions, and
+**Try the demo**. That adds a demo device and the `soda-machine` application with its actions, and
 shows a command like this one:
 
 ```sh
@@ -76,6 +76,8 @@ From the dashboard, open the device and choose **Run action**:
 | Dispense | Sells the product and quantity you pick. Fails with `slot_empty` when the product is sold out, `not_enough_stock` when you ask for more than is left, and `jammed` while the dispenser is jammed. |
 | Restock | Fills every product back to 20. |
 | Clear jam | Clears a jammed dispenser. |
+| Lock buying | Stops sales from the page for phones. The page still shows the stock and says buying opens soon. The keyboard and Dispense still sell. |
+| Unlock buying | Lets phones buy from the page again. The machine starts with buying open. |
 
 The actions and their fields are defined in Photon Now, on the `soda-machine` application under
 **Applications**. This program only answers them.
@@ -92,8 +94,12 @@ go to **Tunnels**, choose **Add tunnel**, and pick **HTTP / HTTPS** with local p
 the tunnel's address on the phone.
 
 A purchase sells from the same stock as the keyboard and the dashboard, and every open page shows the
-change about a second later. If another program already uses port 8000, the app runs without the page
-and says so on its screen.
+change about a second later. While buying is locked, the page shows the stock and sells nothing. If
+another program already uses port 8000, the app runs without the page and says so on its screen.
+
+The app also counts the pages open right now. Each page sends a random name with its stock requests,
+and one that has not asked for 5 seconds is no longer counted. `/visitors` answers the count, as
+`{"visitors":12}`, to any website, so a slide shown somewhere else can show how many people are looking.
 
 ## How it talks to Photon Now
 
@@ -103,18 +109,18 @@ device. The app connects there and sends one JSON object per message:
 ```
 app:   {"type":"hello","protocol":1,"application":"soda-machine"}
 agent: {"type":"ready","protocol":1,"application":"soda-machine",
-        "actions":["clear-jam","dispense","restock"],
+        "actions":["clear-jam","dispense","lock-buying","restock","unlock-buying"],
         "limits":{"maxFrameBytes":65536,"maxReportBytes":8192,"maxReportBurst":6,
                   "reportRefillSeconds":10,"maxAlertsPerMinute":10}}
 
 app:   {"type":"report",
-        "state":{"machineState":"Idle","inventory":{"Cola":12,"Orange":8,"Water":15},"totalItems":35},
+        "state":{"machineState":"Idle","buying":"Open","inventory":{"Cola":12,"Orange":8,"Water":15},"totalItems":35},
         "health":{"status":"healthy"}}
 agent: {"type":"ack"}
 
 agent: {"type":"invoke","id":"7c8f4b1a","action":"dispense","input":{"sku":"Cola","quantity":10}}
 app:   {"type":"report",
-        "state":{"machineState":"Idle","inventory":{"Cola":2,"Orange":8,"Water":15},"totalItems":25},
+        "state":{"machineState":"Idle","buying":"Open","inventory":{"Cola":2,"Orange":8,"Water":15},"totalItems":25},
         "health":{"status":"healthy"}}
 app:   {"type":"alert","id":"alert-1","severity":"warning","key":"inventory.low",
         "message":"Cola stock is below 3","dedupKey":"cola-low",

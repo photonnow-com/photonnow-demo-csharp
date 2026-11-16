@@ -183,8 +183,14 @@ namespace PhotonDemoApp
                 Console.WriteLine(new string('=', 48));
                 Console.WriteLine("State:  " + state.PadRight(12) + " Health: " + health);
                 Console.WriteLine("Stock:  " + string.Join("  ", stock));
+                string page = _page;
+                if (_machine.BuyingLocked)
+                {
+                    page += ", buying locked";
+                }
+
                 Console.WriteLine("Photon: " + photon);
-                Console.WriteLine("Page:   " + _page);
+                Console.WriteLine("Page:   " + page);
                 Console.WriteLine();
                 Console.WriteLine("Keys: [1] Cola  [2] Orange  [3] Water  [R] Restock");
                 Console.WriteLine("      [J] Jam   [H] Clear jam          [Q] Quit");
@@ -198,7 +204,8 @@ namespace PhotonDemoApp
                 if (_photon != null)
                 {
                     Console.WriteLine();
-                    Console.WriteLine("Dispense, Restock and Clear jam also run from the dashboard.");
+                    Console.WriteLine("Dispense, Restock and Clear jam also run from the dashboard, and so do");
+                    Console.WriteLine("Lock buying and Unlock buying, for the page.");
                 }
             }
         }
@@ -215,6 +222,7 @@ namespace PhotonDemoApp
         private readonly Dictionary<string, int> _stock = new Dictionary<string, int>();
         private readonly List<string> _lowStock = new List<string>();
         private bool _jammed;
+        private bool _buyingLocked;
         private int _restocks;
 
         public SodaMachine()
@@ -230,6 +238,13 @@ namespace PhotonDemoApp
         public bool Jammed
         {
             get { lock (_gate) { return _jammed; } }
+        }
+
+        // Whether the operator has stopped phones buying from the page. The machine starts with
+        // buying open.
+        public bool BuyingLocked
+        {
+            get { lock (_gate) { return _buyingLocked; } }
         }
 
         // How many times the machine has been restocked since it started.
@@ -250,10 +265,27 @@ namespace PhotonDemoApp
         // Sells a product and returns how many are left.
         public int Dispense(string sku, int quantity)
         {
+            return Dispense(sku, quantity, false);
+        }
+
+        // Sells one can to a phone. While buying is locked, the page still shows the stock but
+        // sells nothing. The keyboard and the dashboard dispense either way.
+        public int Sell(string sku)
+        {
+            return Dispense(sku, 1, true);
+        }
+
+        private int Dispense(string sku, int quantity, bool toPhone)
+        {
             int left;
 
             lock (_gate)
             {
+                if (toPhone && _buyingLocked)
+                {
+                    throw new MachineException("buying_locked", "Buying opens soon");
+                }
+
                 if (!_stock.ContainsKey(sku))
                 {
                     throw new MachineException("unknown_sku", "This machine does not sell '" + sku + "'");
@@ -292,6 +324,23 @@ namespace PhotonDemoApp
 
             Changed?.Invoke("Dispensed " + quantity + " " + sku + ", " + left + " left.");
             return left;
+        }
+
+        public void LockBuying(bool locked)
+        {
+            lock (_gate)
+            {
+                _buyingLocked = locked;
+            }
+
+            if (locked)
+            {
+                Changed?.Invoke("Buying locked. Phones see the stock and cannot buy.");
+            }
+            else
+            {
+                Changed?.Invoke("Buying unlocked.");
+            }
         }
 
         public void Restock()
@@ -672,6 +721,16 @@ namespace PhotonDemoApp
                         result["cleared"] = _machine.ClearJam();
                         break;
 
+                    case "lock-buying":
+                        _machine.LockBuying(true);
+                        result["locked"] = true;
+                        break;
+
+                    case "unlock-buying":
+                        _machine.LockBuying(false);
+                        result["locked"] = false;
+                        break;
+
                     default:
                         throw new MachineException("unknown_action", "This machine has no action '" + action + "'");
                 }
@@ -806,6 +865,15 @@ namespace PhotonDemoApp
             {
                 state["machineState"] = "Idle";
                 health["status"] = "healthy";
+            }
+
+            if (_machine.BuyingLocked)
+            {
+                state["buying"] = "Locked";
+            }
+            else
+            {
+                state["buying"] = "Open";
             }
 
             state["inventory"] = inventory;
@@ -986,8 +1054,19 @@ namespace PhotonDemoApp
     {
         public const int Port = 8000;
 
+        // An open page asks for the stock once a second, so one that has not asked for this long
+        // has been closed.
+        private static readonly TimeSpan StillOpen = TimeSpan.FromSeconds(5);
+
+        // Enough for any room. Past it a new page is not counted, so made-up names cannot fill
+        // the machine's memory.
+        private const int MostPages = 1000;
+
         private readonly SodaMachine _machine;
         private readonly PhotonConnection? _photon;
+
+        // Each open page and when it last asked for the stock.
+        private readonly Dictionary<string, DateTime> _pages = new Dictionary<string, DateTime>();
         private byte[] _html = new byte[0];
 
         // photon is null when the machine runs on its own.
@@ -1019,6 +1098,7 @@ namespace PhotonDemoApp
                 WebApplication app = builder.Build();
                 app.MapGet("/", Page);
                 app.MapGet("/stock", Stock);
+                app.MapGet("/visitors", Visitors);
                 app.MapPost("/buy/{sku}", Buy);
                 // The page takes over Ctrl+C and the signal that stops a service. Either one ends the app.
                 app.Lifetime.ApplicationStopping.Register(Quit);
@@ -1070,9 +1150,67 @@ namespace PhotonDemoApp
             return Results.Bytes(_html, "text/html; charset=utf-8");
         }
 
-        private IResult Stock()
+        // An open page sends the random name it picked, so the machine can count the open pages.
+        private IResult Stock(string? page)
         {
+            if (page != null)
+            {
+                Seen(page);
+            }
+
             return Results.Json(new StockReport(_machine, _photon));
+        }
+
+        // How many pages are open right now. Any website may read the number, so a slide shown
+        // somewhere else can count the people looking. It tells nothing else.
+        private IResult Visitors(HttpResponse response)
+        {
+            response.Headers["Access-Control-Allow-Origin"] = "*";
+            response.Headers["Cache-Control"] = "no-store";
+
+            lock (_pages)
+            {
+                ForgetClosed(DateTime.UtcNow);
+                return Results.Json(new VisitorCount(_pages.Count));
+            }
+        }
+
+        private void Seen(string page)
+        {
+            if (page.Length == 0 || page.Length > 32)
+            {
+                return;
+            }
+
+            DateTime now = DateTime.UtcNow;
+
+            lock (_pages)
+            {
+                ForgetClosed(now);
+
+                if (_pages.Count < MostPages || _pages.ContainsKey(page))
+                {
+                    _pages[page] = now;
+                }
+            }
+        }
+
+        private void ForgetClosed(DateTime now)
+        {
+            List<string> closed = new List<string>();
+
+            foreach (KeyValuePair<string, DateTime> page in _pages)
+            {
+                if (now - page.Value > StillOpen)
+                {
+                    closed.Add(page.Key);
+                }
+            }
+
+            foreach (string page in closed)
+            {
+                _pages.Remove(page);
+            }
         }
 
         // Sells one can. Two phones buying the last can at once: the machine's lock lets one of
@@ -1081,7 +1219,7 @@ namespace PhotonDemoApp
         {
             try
             {
-                _machine.Dispense(sku, 1);
+                _machine.Sell(sku);
             }
             catch (MachineException refused)
             {
@@ -1100,6 +1238,7 @@ namespace PhotonDemoApp
             Stock = machine.Stock();
             Jammed = machine.Jammed;
             Restocks = machine.Restocks;
+            Locked = machine.BuyingLocked;
             Connected = photon != null && photon.Status == "connected";
         }
 
@@ -1107,8 +1246,23 @@ namespace PhotonDemoApp
         public bool Jammed { get; }
         public int Restocks { get; }
 
+        // Whether the operator has locked buying, so the page says buying opens soon.
+        public bool Locked { get; }
+
         // Whether the machine is connected to Photon, so the page only says the operator was alerted when it was.
         public bool Connected { get; }
+    }
+
+    // What /visitors answers.
+    class VisitorCount
+    {
+        public VisitorCount(int visitors)
+        {
+            Visitors = visitors;
+        }
+
+        // How many pages asked for the stock in the last few seconds.
+        public int Visitors { get; }
     }
 
     class Refusal
