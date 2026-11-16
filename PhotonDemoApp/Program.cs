@@ -23,12 +23,16 @@ using Microsoft.Extensions.Logging;
 // operator runs from the dashboard, raises an alert when a product runs low, and reconnects when
 // the agent restarts.
 //
-// PHOTON_APPLICATION is the application's name in Photon Now. Without it the machine runs on its own.
+// PHOTON_APPLICATION is the application's name in Photon Now. Without it, the name in the
+// photon-app.json beside the app, which Photon Now installs an update with. Without either the
+// machine runs on its own.
 // PHOTON_APP_CHANNEL_PORT is the agent's port, for an agent that does not listen on 19140.
 //
 // Program reads the keyboard and draws the screen. SodaMachine keeps the stock. PhotonConnection
 // is the part to copy into your own app: it is everything that talks to the agent. ShopPage serves
-// the machine's page for phones on port 8000, for a Photon Now web tunnel.
+// the machine's page for phones on port 8000, for a Photon Now web tunnel. Installed reads the
+// photon-app.json, LogFile keeps a log View logs can follow, and ScreenShare shows the screen to
+// the soda command.
 
 namespace PhotonDemoApp
 {
@@ -37,6 +41,9 @@ namespace PhotonDemoApp
         private static readonly SodaMachine _machine = new SodaMachine();
         private static readonly List<string> _lines = new List<string>();
         private static readonly object _screen = new object();
+        private static readonly Installed _installed = Installed.Read();
+        private static readonly ScreenShare _share = new ScreenShare(Press);
+        private static LogFile? _log;
         private static PhotonConnection? _photon;
         private static string _page = "";
 
@@ -44,7 +51,29 @@ namespace PhotonDemoApp
         {
             _machine.Changed += Show;
 
+            if (_installed.LogFolder != null)
+            {
+                LogFile log = new LogFile(_installed.LogFolder);
+                _log = log;
+                // Q, Ctrl+C and the signal that stops a service all end the process here.
+                AppDomain.CurrentDomain.ProcessExit += (sender, e) => log.Write("The soda machine stopped.");
+            }
+
+            if (_installed.Version == null)
+            {
+                Show("The soda machine started.");
+            }
+            else
+            {
+                Show("The soda machine started, version " + _installed.Version + ".");
+            }
+
             string? application = Environment.GetEnvironmentVariable("PHOTON_APPLICATION");
+
+            if (string.IsNullOrWhiteSpace(application))
+            {
+                application = _installed.Application;
+            }
 
             if (string.IsNullOrWhiteSpace(application))
             {
@@ -79,6 +108,12 @@ namespace PhotonDemoApp
                 _photon.Start();
             }
 
+            problem = _share.Start();
+            if (problem != null)
+            {
+                Show("The soda command cannot show this screen: " + problem);
+            }
+
             Draw();
 
             while (true)
@@ -90,22 +125,29 @@ namespace PhotonDemoApp
                     return;
                 }
 
-                try
+                Press(key);
+            }
+        }
+
+        // A key from the keyboard or from the soda command. Q is not one of them: on the keyboard it
+        // quits, and the soda command leaves on it without sending it.
+        private static void Press(char key)
+        {
+            try
+            {
+                switch (char.ToUpperInvariant(key))
                 {
-                    switch (key)
-                    {
-                        case '1': _machine.Dispense("Cola", 1); break;
-                        case '2': _machine.Dispense("Orange", 1); break;
-                        case '3': _machine.Dispense("Water", 1); break;
-                        case 'R': _machine.Restock(); break;
-                        case 'J': _machine.Jam(); break;
-                        case 'H': _machine.ClearJam(); break;
-                    }
+                    case '1': _machine.Dispense("Cola", 1); break;
+                    case '2': _machine.Dispense("Orange", 1); break;
+                    case '3': _machine.Dispense("Water", 1); break;
+                    case 'R': _machine.Restock(); break;
+                    case 'J': _machine.Jam(); break;
+                    case 'H': _machine.ClearJam(); break;
                 }
-                catch (MachineException refused)
-                {
-                    Show(refused.Message + ".");
-                }
+            }
+            catch (MachineException refused)
+            {
+                Show(refused.Message + ".");
             }
         }
 
@@ -127,87 +169,122 @@ namespace PhotonDemoApp
             return (char)key;
         }
 
-        // Adds a line to "What is happening" and draws the screen again. Without a terminal there is
-        // no screen to draw, so the line is printed.
+        // Adds a line to "What is happening", writes it to the log, and draws the screen again.
+        // Without a terminal no one sees the screen there, so the line is printed too.
         private static void Show(string line)
         {
-            if (Console.IsOutputRedirected)
+            string? problem = null;
+            if (_log != null)
             {
-                Console.WriteLine(line);
-                return;
+                problem = _log.Write(line);
             }
 
             lock (_screen)
             {
-                _lines.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + line);
-                if (_lines.Count > 7)
+                Remember(line);
+                if (problem != null)
                 {
-                    _lines.RemoveAt(0);
+                    Remember(problem);
                 }
+            }
+
+            if (Console.IsOutputRedirected)
+            {
+                Console.WriteLine(line);
             }
 
             Draw();
         }
 
+        private static void Remember(string line)
+        {
+            _lines.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + line);
+            if (_lines.Count > 7)
+            {
+                _lines.RemoveAt(0);
+            }
+        }
+
+        // Draws the screen on the terminal, if there is one, and for the soda command.
         private static void Draw()
         {
-            if (Console.IsOutputRedirected)
-            {
-                return;
-            }
-
             lock (_screen)
             {
-                string state = "Idle";
-                string health = "Healthy";
-                if (_machine.Jammed)
-                {
-                    state = "Jammed";
-                    health = "Degraded";
-                }
+                string screen = Screen();
+                _share.Show(screen);
 
-                List<string> stock = new List<string>();
-                foreach (KeyValuePair<string, int> product in _machine.Stock())
+                if (!Console.IsOutputRedirected)
                 {
-                    stock.Add(product.Key + " " + product.Value);
-                }
-
-                string photon = "off";
-                if (_photon != null)
-                {
-                    photon = _photon.Status;
-                }
-
-                Console.Clear();
-                Console.WriteLine("PHOTON NOW  /  SODA MACHINE DEMO");
-                Console.WriteLine(new string('=', 48));
-                Console.WriteLine("State:  " + state.PadRight(12) + " Health: " + health);
-                Console.WriteLine("Stock:  " + string.Join("  ", stock));
-                string page = _page;
-                if (_machine.BuyingLocked)
-                {
-                    page += ", buying locked";
-                }
-
-                Console.WriteLine("Photon: " + photon);
-                Console.WriteLine("Page:   " + page);
-                Console.WriteLine();
-                Console.WriteLine("Keys: [1] Cola  [2] Orange  [3] Water  [R] Restock");
-                Console.WriteLine("      [J] Jam   [H] Clear jam          [Q] Quit");
-                Console.WriteLine();
-                Console.WriteLine("What is happening");
-                foreach (string line in _lines)
-                {
-                    Console.WriteLine("  " + line);
-                }
-
-                if (_photon != null)
-                {
-                    Console.WriteLine();
-                    Console.WriteLine("Dispense, Restock, Clear jam, Lock buying and Unlock buying");
-                    Console.WriteLine("also run from the dashboard.");
+                    Console.Clear();
+                    Console.Write(screen);
                 }
             }
+        }
+
+        private static string Screen()
+        {
+            string state = "Idle";
+            string health = "Healthy";
+            if (_machine.Jammed)
+            {
+                state = "Jammed";
+                health = "Degraded";
+            }
+
+            List<string> stock = new List<string>();
+            foreach (KeyValuePair<string, int> product in _machine.Stock())
+            {
+                stock.Add(product.Key + " " + product.Value);
+            }
+
+            string photon = "off";
+            if (_photon != null)
+            {
+                photon = _photon.Status;
+            }
+
+            string page = _page;
+            if (_machine.BuyingLocked)
+            {
+                page += ", buying locked";
+            }
+
+            StringBuilder screen = new StringBuilder();
+            screen.AppendLine("PHOTON NOW  /  SODA MACHINE DEMO");
+            screen.AppendLine(new string('=', 48));
+            screen.AppendLine("State:  " + state.PadRight(12) + " Health: " + health);
+            screen.AppendLine("Stock:  " + string.Join("  ", stock));
+            screen.AppendLine("Photon: " + photon);
+            screen.AppendLine("Page:   " + page);
+            if (_installed.Version != null)
+            {
+                screen.AppendLine("Version: " + _installed.Version);
+            }
+
+            screen.AppendLine();
+            screen.AppendLine("Keys: [1] Cola  [2] Orange  [3] Water  [R] Restock");
+            screen.AppendLine("      [J] Jam   [H] Clear jam          [Q] Quit");
+            screen.AppendLine();
+            screen.AppendLine("What is happening");
+            foreach (string line in _lines)
+            {
+                screen.AppendLine("  " + line);
+            }
+
+            if (_photon != null)
+            {
+                screen.AppendLine();
+                screen.AppendLine("Dispense, Restock, Clear jam, Simulate jam, Lock buying");
+                screen.AppendLine("and Unlock buying also run from the dashboard.");
+            }
+
+            return screen.ToString();
+        }
+
+        // The version for the page for phones, or null when the app was not installed by Photon Now.
+        public static string? Version
+        {
+            get { return _installed.Version; }
         }
     }
 
@@ -278,6 +355,7 @@ namespace PhotonDemoApp
         private int Dispense(string sku, int quantity, bool toPhone)
         {
             int left;
+            bool low = false;
 
             lock (_gate)
             {
@@ -319,10 +397,26 @@ namespace PhotonDemoApp
                 if (left < Low && !_lowStock.Contains(sku))
                 {
                     _lowStock.Add(sku);
+                    low = true;
                 }
             }
 
-            Changed?.Invoke("Dispensed " + quantity + " " + sku + ", " + left + " left.");
+            string line;
+            if (toPhone)
+            {
+                line = "Sold 1 " + sku + " to a phone, " + left + " left.";
+            }
+            else
+            {
+                line = "Dispensed " + quantity + " " + sku + ", " + left + " left.";
+            }
+
+            if (low)
+            {
+                line += " " + sku + " is running low.";
+            }
+
+            Changed?.Invoke(line);
             return left;
         }
 
@@ -719,6 +813,11 @@ namespace PhotonDemoApp
 
                     case "clear-jam":
                         result["cleared"] = _machine.ClearJam();
+                        break;
+
+                    case "simulate-jam":
+                        _machine.Jam();
+                        result["jammed"] = true;
                         break;
 
                     case "lock-buying":
@@ -1240,6 +1339,7 @@ namespace PhotonDemoApp
             Restocks = machine.Restocks;
             Locked = machine.BuyingLocked;
             Connected = photon != null && photon.Status == "connected";
+            Version = Program.Version;
         }
 
         public Dictionary<string, int> Stock { get; }
@@ -1251,6 +1351,10 @@ namespace PhotonDemoApp
 
         // Whether the machine is connected to Photon, so the page only says the operator was alerted when it was.
         public bool Connected { get; }
+
+        // The version Photon Now installed, so the page shows an update as it lands. Null when the
+        // app was started some other way.
+        public string? Version { get; }
     }
 
     // What /visitors answers.
@@ -1275,5 +1379,301 @@ namespace PhotonDemoApp
 
         public string Error { get; }
         public string Message { get; }
+    }
+
+    // What Photon Now installed this copy with: the photon-app.json beside it, which an update
+    // archive carries. A copy started some other way, such as from the Docker image or with
+    // dotnet run, has none.
+    class Installed
+    {
+        public string? Application { get; private set; }
+        public string? Version { get; private set; }
+
+        // The folder photon-app.json names in "logs", which View logs in the dashboard reads.
+        public string? LogFolder { get; private set; }
+
+        public static Installed Read()
+        {
+            Installed installed = new Installed();
+            JsonObject? manifest;
+
+            try
+            {
+                manifest = JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "photon-app.json"))) as JsonObject;
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException || error is JsonException)
+            {
+                return installed;
+            }
+
+            if (manifest != null)
+            {
+                installed.Application = Text(manifest["application"]);
+                installed.Version = Text(manifest["version"]);
+
+                string? logs = Text(manifest["logs"]);
+                if (logs != null)
+                {
+                    // A path inside the app's folder, or a full one, which Combine keeps as it is.
+                    installed.LogFolder = Path.Combine(AppContext.BaseDirectory, logs);
+                }
+            }
+
+            return installed;
+        }
+
+        private static string? Text(JsonNode? value)
+        {
+            string? text;
+            JsonValue? json = value as JsonValue;
+
+            if (json != null && json.TryGetValue(out text) && text.Trim().Length > 0)
+            {
+                return text.Trim();
+            }
+
+            return null;
+        }
+    }
+
+    // The lines "What is happening" shows, kept in soda-machine.log in the log folder. Past 1 MB the
+    // file becomes soda-machine.log.1 and a new one starts, so it never fills the disk.
+    class LogFile
+    {
+        private const long Largest = 1024 * 1024;
+
+        private readonly string _folder;
+        private readonly string _path;
+        private readonly object _gate = new object();
+        private bool _failing;
+
+        public LogFile(string folder)
+        {
+            _folder = folder;
+            _path = Path.Combine(folder, "soda-machine.log");
+        }
+
+        // Returns why the line could not be written, once until a line is written again, and null
+        // otherwise. Each line opens and closes the file, so a reader never finds it held open.
+        public string? Write(string line)
+        {
+            lock (_gate)
+            {
+                try
+                {
+                    Directory.CreateDirectory(_folder);
+
+                    FileInfo file = new FileInfo(_path);
+                    if (file.Exists && file.Length > Largest)
+                    {
+                        File.Move(_path, _path + ".1", true);
+                    }
+
+                    File.AppendAllText(_path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + line + Environment.NewLine);
+                    _failing = false;
+                    return null;
+                }
+                catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+                {
+                    if (_failing)
+                    {
+                        return null;
+                    }
+
+                    _failing = true;
+                    return "The log cannot be written: " + error.Message;
+                }
+            }
+        }
+    }
+
+    // The screen for the soda command, which shows it in a terminal of its own, such as one opened on
+    // the device from the dashboard. It matters when Photon Now starts the app: then no one sees its
+    // own screen. It listens on this computer only, on port 8001, and a viewer's keys work as the
+    // keyboard's do.
+    class ScreenShare
+    {
+        public const int Port = 8001;
+
+        // Enough for anyone watching. Past it a viewer is turned away, so a stuck one cannot pile up.
+        private const int MostViewers = 8;
+
+        // Clear the terminal and hide its cursor, then the screen.
+        private const string Top = "\u001b[?25l\u001b[H\u001b[2J";
+
+        private readonly Action<char> _press;
+        private readonly List<Viewer> _viewers = new List<Viewer>();
+        private string _screen = "";
+
+        public ScreenShare(Action<char> press)
+        {
+            _press = press;
+        }
+
+        // Returns null once it listens, or why it could not, such as another program using the port.
+        public string? Start()
+        {
+            try
+            {
+                TcpListener listener = new TcpListener(IPAddress.Loopback, Port);
+                listener.Start();
+                Task.Run(() => AcceptAsync(listener));
+                return null;
+            }
+            catch (SocketException error)
+            {
+                return error.Message;
+            }
+        }
+
+        // Never waits for a viewer: each one is sent the newest screen when it is ready for it.
+        public void Show(string screen)
+        {
+            string frame = Top + screen.Replace("\r\n", "\n").Replace("\n", "\r\n");
+
+            lock (_viewers)
+            {
+                _screen = frame;
+
+                foreach (Viewer viewer in _viewers)
+                {
+                    viewer.Show(frame);
+                }
+            }
+        }
+
+        private async Task AcceptAsync(TcpListener listener)
+        {
+            while (true)
+            {
+                TcpClient client = await listener.AcceptTcpClientAsync();
+                Viewer viewer = new Viewer(client);
+                bool room;
+
+                lock (_viewers)
+                {
+                    room = _viewers.Count < MostViewers;
+                    if (room)
+                    {
+                        _viewers.Add(viewer);
+                        viewer.Show(_screen);
+                    }
+                }
+
+                if (room)
+                {
+                    _ = ServeAsync(viewer);
+                }
+                else
+                {
+                    client.Dispose();
+                }
+            }
+        }
+
+        // Sends the screen and reads the viewer's keys until either side ends.
+        private async Task ServeAsync(Viewer viewer)
+        {
+            try
+            {
+                await Task.WhenAny(viewer.SendAsync(), ReadKeysAsync(viewer));
+            }
+            catch (Exception)
+            {
+                // The viewer went away.
+            }
+            finally
+            {
+                lock (_viewers)
+                {
+                    _viewers.Remove(viewer);
+                }
+
+                viewer.Close();
+            }
+        }
+
+        private async Task ReadKeysAsync(Viewer viewer)
+        {
+            byte[] keys = new byte[64];
+
+            while (true)
+            {
+                int read = await viewer.Stream.ReadAsync(keys, 0, keys.Length);
+                if (read == 0)
+                {
+                    return;
+                }
+
+                for (int i = 0; i < read; i++)
+                {
+                    _press((char)keys[i]);
+                }
+            }
+        }
+
+        class Viewer
+        {
+            private readonly TcpClient _client;
+            private readonly SemaphoreSlim _ready = new SemaphoreSlim(0);
+            private string? _next;
+            private bool _closed;
+
+            public Viewer(TcpClient client)
+            {
+                _client = client;
+                Stream = client.GetStream();
+            }
+
+            public NetworkStream Stream { get; }
+
+            public void Show(string frame)
+            {
+                lock (_ready)
+                {
+                    bool waiting = _next != null;
+                    _next = frame;
+                    if (!waiting)
+                    {
+                        _ready.Release();
+                    }
+                }
+            }
+
+            public async Task SendAsync()
+            {
+                while (true)
+                {
+                    await _ready.WaitAsync();
+                    string frame;
+
+                    lock (_ready)
+                    {
+                        if (_closed)
+                        {
+                            return;
+                        }
+
+                        frame = _next ?? "";
+                        _next = null;
+                    }
+
+                    byte[] bytes = Encoding.UTF8.GetBytes(frame);
+                    await Stream.WriteAsync(bytes, 0, bytes.Length);
+                }
+            }
+
+            // Ends the send loop too, which would otherwise wait for a screen forever.
+            public void Close()
+            {
+                lock (_ready)
+                {
+                    _closed = true;
+                }
+
+                _ready.Release();
+                _client.Dispose();
+            }
+        }
     }
 }

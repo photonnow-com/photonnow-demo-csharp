@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "application": "soda-machine",
+  "version": "1.0.0",
+  "platforms": ["linux"],
+  "installPath": "/home/app/soda-machine",
+  "startCommand": {
+    "command": "dotnet",
+    "args": ["photon-demo-app.dll"]
+  },
+  "startWithDevice": true,
+  "healthCheck": {
+    "url": "http://localhost:8000/stock"
+  },
+  "logs": "logs"
+}

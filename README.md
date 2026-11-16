@@ -4,12 +4,13 @@ A console app that plays a soda machine and connects to [Photon Now](https://pho
 sample for connecting your own software on a device: one source file, no Photon Now SDK, a WebSocket
 and JSON.
 
-It shows four things:
+It shows these things:
 
 - stock and health on the dashboard, updated as they change
-- actions an operator runs from the dashboard: Dispense, Restock, Clear jam, and Lock and Unlock buying
+- actions an operator runs from the dashboard: Dispense, Restock, Simulate jam, Clear jam, and Lock and Unlock buying
 - an alert when a product is running low
 - reconnecting when the agent restarts
+- a log file the dashboard's View logs follows, and an update archive Photon Now installs
 
 It also serves a page for phones, so people can buy from the machine through a Photon Now web tunnel.
 
@@ -23,7 +24,7 @@ You need a Photon Now account and Docker. In the dashboard, open **Devices**, ch
 shows a command like this one:
 
 ```sh
-docker run --pull=always --rm -it \
+docker run --pull=always -it --restart unless-stopped --name soda-machine \
   -e PHOTON_ENROLL_CODE=<code> \
   -e PHOTON_HOST=<host> \
   -e PHOTON_PORT=443 \
@@ -33,8 +34,14 @@ docker run --pull=always --rm -it \
 ```
 
 The container runs the Photon Now agent and this app side by side. The device comes online, and the
-machine's state, stock and health appear on its row in **Devices**. The enrollment code in the command
-works once, so a second run needs a new command.
+machine's state, stock and health appear on its row in **Devices**. The machine keeps running, and Docker
+starts it again after a restart with the same device, until you remove it with
+`docker rm -f soda-machine`. The enrollment code in the command works once, so a new container needs a
+new command.
+
+`Q` leaves the machine's screen and the machine carries on in the background. To see the screen again,
+run `docker exec -it soda-machine soda`, or open a terminal on the device from the dashboard and type
+`soda`. Its keys work there too.
 
 ## Run it next to an agent
 
@@ -67,7 +74,7 @@ From the keyboard:
 | `R` | Restock, 20 of each |
 | `J` | Jam the dispenser |
 | `H` | Clear the jam |
-| `Q` | Quit |
+| `Q` | Quit, or leave the screen in `soda` |
 
 From the dashboard, open the device and choose **Run action**:
 
@@ -75,6 +82,7 @@ From the dashboard, open the device and choose **Run action**:
 |---|---|
 | Dispense | Sells the product and quantity you pick. Fails with `slot_empty` when the product is sold out, `not_enough_stock` when you ask for more than is left, and `jammed` while the dispenser is jammed. |
 | Restock | Fills every product back to 20. |
+| Simulate jam | Jams the dispenser, as a stuck can would. |
 | Clear jam | Clears a jammed dispenser. |
 | Lock buying | Stops sales from the page for phones. The page still shows the stock and says buying opens soon. The keyboard and Dispense still sell. |
 | Unlock buying | Lets phones buy from the page again. The machine starts with buying open. |
@@ -85,6 +93,24 @@ The actions and their fields are defined in Photon Now, on the `soda-machine` ap
 A sale that leaves fewer than 3 of a product raises an `inventory.low` alert. If Photon cannot
 take it, for example while the device is offline, the app sends it again with its next report. A
 jam reports the app as degraded until it is cleared.
+
+## The screen in another terminal
+
+The app also shows its screen on port 8001, on this computer only, for the `soda` command in the Docker
+image. A viewer gets the screen each time it changes and its keys work as the keyboard's do. That matters
+when Photon Now starts the app itself, since then no one sees the app's own screen.
+
+## Updating it from the dashboard
+
+[`PhotonDemoApp/photon-app.json`](PhotonDemoApp/photon-app.json) is the manifest Photon Now installs the
+app with: where it goes, the command that starts it, that the agent starts it with the device and keeps it
+running, the address that says it answers, and its log folder. Publish the app, put the manifest at the
+root of a `.tar.gz`, upload it under **Files**, and run **Update app** on the device. Photon Now stops the
+running copy, swaps the folder, starts the new version, and rolls back if it does not answer.
+
+An installed copy reads its manifest: it connects as the application the manifest names, the page shows
+its version, and it writes `soda-machine.log` in the manifest's `logs` folder, which **View logs** follows.
+A copy started any other way has no manifest and does none of this.
 
 ## The page for phones
 
