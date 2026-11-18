@@ -1,0 +1,106 @@
+{
+  "$schema": "https://photonnow.com/schemas/photon-actions.json",
+  "actions": [
+    {
+      "actionId": "dispense",
+      "label": "Dispense",
+      "description": "Dispense a product from the machine.",
+      "fields": [
+        {
+          "key": "sku",
+          "label": "Product",
+          "type": "select",
+          "options": [
+            "Cola",
+            "Orange",
+            "Water"
+          ],
+          "required": true
+        },
+        {
+          "key": "quantity",
+          "label": "Quantity",
+          "type": "number",
+          "defaultValue": 1
+        }
+      ],
+      "results": [
+        {
+          "key": "dispensed",
+          "type": "boolean",
+          "description": "Always true: the product came out. A dispense that cannot happen fails instead."
+        },
+        {
+          "key": "remaining",
+          "type": "number",
+          "description": "How many of that product are left."
+        }
+      ]
+    },
+    {
+      "actionId": "restock",
+      "label": "Restock",
+      "description": "Fill every product back to 20.",
+      "fields": [],
+      "results": [
+        {
+          "key": "restocked",
+          "type": "boolean",
+          "description": "Always true: every product is back to 20."
+        }
+      ]
+    },
+    {
+      "actionId": "simulate-jam",
+      "label": "Simulate jam",
+      "description": "Jam the dispenser, as a stuck can would, to see the app health alert.",
+      "fields": [],
+      "results": [
+        {
+          "key": "jammed",
+          "type": "boolean",
+          "description": "Always true: the dispenser is now jammed."
+        }
+      ]
+    },
+    {
+      "actionId": "clear-jam",
+      "label": "Clear jam",
+      "description": "Clear a jammed dispenser.",
+      "fields": [],
+      "results": [
+        {
+          "key": "cleared",
+          "type": "boolean",
+          "description": "true when a jam was cleared, false when there was none."
+        }
+      ]
+    },
+    {
+      "actionId": "lock-buying",
+      "label": "Lock buying",
+      "description": "Phones on the machine's page still see the stock, and can't buy until you unlock it.",
+      "fields": [],
+      "results": [
+        {
+          "key": "locked",
+          "type": "boolean",
+          "description": "Always true: phones can't buy until you unlock it."
+        }
+      ]
+    },
+    {
+      "actionId": "unlock-buying",
+      "label": "Unlock buying",
+      "description": "Let phones buy from the machine's page again.",
+      "fields": [],
+      "results": [
+        {
+          "key": "locked",
+          "type": "boolean",
+          "description": "Always false: phones can buy again."
+        }
+      ]
+    }
+  ]
+}

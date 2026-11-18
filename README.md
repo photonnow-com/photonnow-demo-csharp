@@ -87,8 +87,9 @@ From the dashboard, open the device and choose **Run action**:
 | Lock buying | Stops sales from the page for phones. The page still shows the stock and says buying opens soon. The keyboard and Dispense still sell. |
 | Unlock buying | Lets phones buy from the page again. The machine starts with buying open. |
 
-The actions and their fields are defined in Photon Now, on the `soda-machine` application under
-**Applications**. This program only answers them.
+The actions, their fields and what each answers are defined in Photon Now, on the `soda-machine`
+application under **Applications**. [`PhotonDemoApp/photon-actions.json`](PhotonDemoApp/photon-actions.json)
+holds the same list: import it there from the ⋯ menu beside **Add action**. This program only answers them.
 
 A sale that leaves fewer than 3 of a product raises an `inventory.low` alert. If Photon cannot
 take it, for example while the device is offline, the app sends it again with its next report. A
