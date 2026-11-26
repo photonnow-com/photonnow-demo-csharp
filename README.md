@@ -113,6 +113,12 @@ An installed copy reads its manifest: it connects as the application the manifes
 its version, and it writes `soda-machine.log` in the manifest's `logs` folder, which **View logs** follows.
 A copy started any other way has no manifest and does none of this.
 
+To install it on every new device, make an action flow with an **Update App** step for the archive. Open
+`soda-machine` under **Applications**, pick that flow as its **Enrollment flow** and turn on **Run this on
+enrollment**, which an administrator confirms with a two-factor code. A device you then add with
+`soda-machine` as its application runs the flow when it first connects and installs the app on its own. The
+Docker image already has the app, so this is for your own devices.
+
 ## The page for phones
 
 The app serves a page on port 8000: the three products, how many of each are left, and a Buy button
